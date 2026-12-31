@@ -1,299 +1,457 @@
 package de.clerictrader;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import net.minecraft.resources.Identifier;
-import net.minecraft.world.phys.EntityHitResult;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MerchantMenu;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.trading.MerchantOffer;
-import net.minecraft.world.item.trading.MerchantOffers;
-
-import java.util.Comparator;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.function.Function;
-import net.minecraft.client.gui.screens.inventory.ContainerScreen;
-import net.minecraft.world.inventory.ChestMenu;
-import net.minecraft.world.level.block.BarrelBlock;
-import net.minecraft.world.level.block.ChestBlock;
-import net.minecraft.world.phys.BlockHitResult;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.BarrelBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
-public class ClericTrader implements ClientModInitializer {
-    private enum State { OFF, SEARCH, OPENING, TRADING, CHEST_OPENING, LOOTING }
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
-    private State state = State.OFF;
+public class ClericTrader implements ClientModInitializer {
+    private static final String[][] OPTIONS = {
+            {"flesh", "Rotten Flesh verkaufen"}, {"glow", "Glowstone kaufen"}, {"xp", "XP-Flaschen kaufen"},
+            {"chests", "Aus Kisten nachfuellen"}, {"shulkers", "Shulker benutzen"},
+            {"craft", "Emerald-Bloecke umcraften"}, {"deposit", "Glowstone/XP einlagern"}};
+
+    private final Properties config = new Properties();
+    private final Deque<BooleanSupplier> jobs = new ArrayDeque<>();
     private final Set<Integer> done = new HashSet<>();
-    private Villager target;
-    private BlockPos chest;
-    private boolean took;
-    private final Set<BlockPos> checked = new HashSet<>();
-    private int wait, ticks, clicks, selected;
-    private List<BlockPos> path = new ArrayList<>();
-    private int step, retries;
+    private final Set<Integer> waiting = new HashSet<>();
+    private final Set<BlockPos> visited = new HashSet<>();
+    private final Set<String> usedShulkers = new HashSet<>();
+    private boolean running, progress, deposit;
+    private int wait, jobTicks;
+    private Minecraft mc;
+    private LocalPlayer player;
 
     @Override
     public void onInitializeClient() {
-        KeyMapping key = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.clerictrader.toggle", InputConstants.KEY_J,
+        load();
+        KeyMapping key = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.clerictrader.toggle",
+                InputConstants.KEY_J,
                 KeyMapping.Category.register(Identifier.fromNamespaceAndPath("clerictrader", "main"))));
-        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            mc = client;
+            player = client.player;
             while (key.consumeClick()) {
-                if (state == State.OFF) {
-                    done.clear();
-                    checked.clear();
-                    chest = null;
-                    target = null;
-                    state = State.SEARCH;
-                    say(mc, "Cleric Trader gestartet");
-                } else {
-                    stop(mc, "Gestoppt");
-                }
+                if (running) stop("Gestoppt");
+                else client.gui.setScreen(new Menu());
             }
-            if (state != State.OFF) tick(mc);
+            if (running) tick();
         });
     }
 
-    private void tick(Minecraft mc) {
-        LocalPlayer player = mc.player;
-        if (player == null || mc.level == null || !player.isAlive()) {
-            state = State.OFF;
-            return;
+    // ---------- Menue und Einstellungen ----------
+
+    private class Menu extends Screen {
+        Menu() { super(Component.literal("Cleric Trader")); }
+
+        @Override
+        protected void init() {
+            int x = width / 2 - 110, y = height / 2 - 96;
+            for (String[] o : OPTIONS) {
+                addRenderableWidget(Button.builder(label(o), b -> {
+                    config.setProperty(o[0], String.valueOf(!on(o[0])));
+                    b.setMessage(label(o));
+                    save();
+                }).bounds(x, y, 220, 20).build());
+                y += 22;
+            }
+            addRenderableWidget(Button.builder(Component.literal("START"), b -> {
+                onClose();
+                start();
+            }).bounds(x, y + 8, 220, 20).build());
         }
+
+        private Component label(String[] o) {
+            return Component.literal(o[1] + ": " + (on(o[0]) ? "AN" : "AUS"));
+        }
+
+        @Override
+        public boolean isPauseScreen() { return false; }
+    }
+
+    private boolean on(String name) { return Boolean.parseBoolean(config.getProperty(name, "true")); }
+
+    private Path file() { return FabricLoader.getInstance().getConfigDir().resolve("clerictrader.properties"); }
+
+    private void load() {
+        try (Reader r = Files.newBufferedReader(file())) { config.load(r); } catch (Exception ignored) { }
+    }
+
+    private void save() {
+        try (Writer w = Files.newBufferedWriter(file())) { config.store(w, null); } catch (Exception ignored) { }
+    }
+
+    // ---------- Ablauf ----------
+
+    private void start() {
+        jobs.clear();
+        done.clear();
+        waiting.clear();
+        visited.clear();
+        usedShulkers.clear();
+        progress = false;
+        wait = 5;
+        running = true;
+        say("Gestartet (J = Stopp)");
+    }
+
+    private void stop(String message) {
+        running = false;
+        jobs.clear();
+        releaseKeys();
+        say(message);
+    }
+
+    private void tick() {
+        if (player == null || mc.level == null || !player.isAlive()) { running = false; jobs.clear(); return; }
         if (wait > 0) { wait--; return; }
-        switch (state) {
-            case SEARCH -> search(mc, player);
-            case OPENING -> {
-                if (mc.gui.screen() instanceof MerchantScreen screen && !screen.getMenu().getOffers().isEmpty()) {
-                    state = State.TRADING;
-                    clicks = 0;
-                    selected = -1;
-                    wait = 5;
-                } else if (++ticks > 60) {
-                    player.closeContainer();
-                    next();
-                }
-            }
-            case TRADING -> trade(mc, player);
-            case CHEST_OPENING -> {
-                if (mc.gui.screen() instanceof ContainerScreen) {
-                    state = State.LOOTING;
-                    wait = 8;
-                } else if (++ticks > 60) {
-                    finishChest(player);
-                }
-            }
-            case LOOTING -> loot(mc, player);
-            default -> { }
-        }
+        if (jobs.isEmpty()) { choose(); return; }
+        if (++jobTicks > 400) { stop("Abgebrochen: haengt fest"); return; }
+        // erst herausnehmen, damit ein Schritt neue Schritte davor einfuegen kann
+        BooleanSupplier job = jobs.poll();
+        if (job.getAsBoolean()) jobTicks = 0;
+        else if (running) jobs.addFirst(job);
     }
 
-    private void search(Minecraft mc, LocalPlayer player) {
-        if (mc.gui.screen() != null) { releaseKeys(mc); return; }
-        if (target != null && !target.isAlive()) target = null;
-        if (target == null && chest == null) {
-            releaseKeys(mc);
-            choose(mc, player);
-            return;
-        }
-
-        if (chest != null) {
-            BlockHitResult hit = visibleChest(mc, player, player.getEyePosition(), chest);
-            if (hit != null && player.onGround()) {
-                releaseKeys(mc);
-                player.lookAt(EntityAnchorArgument.Anchor.EYES, hit.getLocation());
-                mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
-                state = State.CHEST_OPENING;
-                ticks = 0;
-                return;
-            }
-            walk(mc, player);
-            return;
-        }
-
-        // Direkt handeln, sobald er in Reichweite UND sichtbar ist
-        Vec3 visible = visiblePoint(mc, player, player.getEyePosition(), target);
-        if (visible != null && player.onGround()) {
-            releaseKeys(mc);
-            player.lookAt(EntityAnchorArgument.Anchor.EYES, visible);
-            mc.gameMode.interact(player, target,
-                    new EntityHitResult(target, visible), InteractionHand.MAIN_HAND);
-            state = State.OPENING;
-            ticks = 0;
-            return;
-        }
-
-        walk(mc, player);
+    // Fuegt Schritte VOR den restlichen ein
+    private void first(BooleanSupplier... steps) {
+        for (int i = steps.length - 1; i >= 0; i--) jobs.addFirst(steps[i]);
     }
 
-    private void choose(Minecraft mc, LocalPlayer player) {
-        if (flesh(player) < 64 && player.getInventory().getFreeSlot() != -1) {
-            List<BlockPos> chests = new ArrayList<>();
-            BlockPos here = player.blockPosition();
-            for (BlockPos p : nearbyChests(mc, player)) {
-                if (!checked.contains(p)) chests.add(p);
+    private BooleanSupplier once(Runnable r) { return () -> { r.run(); return true; }; }
+
+    private BooleanSupplier pause(int ticks) { return once(() -> wait = ticks); }
+
+    private void later(BooleanSupplier... steps) {
+        jobs.addAll(Arrays.asList(steps));
+        jobTicks = 0;
+    }
+
+    private void choose() {
+        if (mc.gui.screen() != null) return;
+        int emeralds = count(Items.EMERALD);
+        boolean full = free() <= 1;
+
+        if (emeralds == 0 && on("craft") && count(Items.EMERALD_BLOCK) > 0 && !full) {
+            craft();
+            return;
+        }
+        boolean needFlesh = on("flesh") && count(Items.ROTTEN_FLESH) < 64;
+        boolean needEmeralds = emeralds == 0;
+        boolean unload = on("deposit") && (emeralds == 0 || full) && goods() > 0;
+
+        if (on("chests") && (needFlesh || needEmeralds || unload)) {
+            if (containers().stream().allMatch(visited::contains) && progress) {
+                visited.clear();
+                usedShulkers.clear();
+                progress = false;
             }
-            chests.sort(Comparator.comparingDouble(p -> p.distSqr(here)));
-            for (BlockPos c : chests) {
-                List<BlockPos> found = findPath(mc, player, eye -> visibleChest(mc, player, eye, c) != null);
-                if (found == null) { checked.add(c); continue; }
-                chest = c;
-                took = false;
-                start(found);
+            for (BlockPos pos : containers()) {
+                if (visited.contains(pos)) continue;
+                List<BlockPos> path = findPath(eye -> visibleBlock(eye, pos) != null);
+                visited.add(pos);
+                if (path == null) continue;
+                deposit = unload;
+                later(walk(path, eye -> visibleBlock(eye, pos) != null, () -> { }), open(pos), once(() -> transfer(pos)));
                 return;
             }
         }
-        if (emeralds(player) == 0 && flesh(player) == 0) { stop(mc, "Keine Emeralds und kein Fleisch mehr"); return; }
+        if (full) { stop("Inventar voll"); return; }
 
         List<Villager> clerics = mc.level.getEntitiesOfClass(Villager.class, player.getBoundingBox().inflate(32),
-                v -> v.isAlive() && !v.isBaby() && !done.contains(v.getId())
+                v -> v.isAlive() && !v.isBaby() && !done.contains(v.getId()) && !waiting.contains(v.getId())
                         && v.getVillagerData().profession().is(VillagerProfession.CLERIC));
         clerics.sort(Comparator.comparingDouble(v -> v.distanceToSqr(player)));
         for (Villager v : clerics) {
-            List<BlockPos> found = findPath(mc, player, eye -> visiblePoint(mc, player, eye, v) != null);
-            if (found == null) continue;
-            target = v;
-            start(found);
+            Function<Vec3, Boolean> goal = eye -> visiblePoint(eye, v) != null;
+            List<BlockPos> path = findPath(goal);
+            if (path == null) continue;
+            trade(v, path, goal);
             return;
         }
-        stop(mc, "Fertig: kein erreichbarer Cleric mehr");
+        stop("Fertig: nichts mehr zu tun");
     }
 
-    private void start(List<BlockPos> found) {
-        path = found;
-        step = 0;
-        ticks = 0;
-        retries = 0;
+    // ---------- Handeln ----------
+
+    private void trade(Villager v, List<BlockPos> path, Function<Vec3, Boolean> goal) {
+        int[] clicks = {0};
+        int[] selected = {-1};
+        later(walk(path, goal, () -> done.add(v.getId())), once(() -> {
+            Vec3 point = visiblePoint(player.getEyePosition(), v);
+            if (point == null) return;
+            player.lookAt(EntityAnchorArgument.Anchor.EYES, point);
+            mc.gameMode.interact(player, v, new EntityHitResult(v, point), InteractionHand.MAIN_HAND);
+        }), pause(10), () -> {
+            if (!(mc.gui.screen() instanceof MerchantScreen screen)) { done.add(v.getId()); return true; }
+            MerchantMenu menu = screen.getMenu();
+            if (menu.getOffers().isEmpty()) return false;
+            if (selected[0] >= 0) {
+                if (!menu.getSlot(2).getItem().isEmpty()) click(menu, 2, 0, ContainerInput.QUICK_MOVE);
+                selected[0] = -1;
+                jobTicks = 0;
+                wait = 8;
+                return false;
+            }
+            boolean missing = false;
+            for (int i = 0; i < menu.getOffers().size() && clicks[0] < 30 && free() > 0; i++) {
+                MerchantOffer offer = menu.getOffers().get(i);
+                Item cost = offer.getCostA().getItem();
+                Item result = offer.getResult().getItem();
+                boolean wanted = (on("flesh") && cost == Items.ROTTEN_FLESH && result == Items.EMERALD)
+                        || (cost == Items.EMERALD && on("glow") && result == Items.GLOWSTONE)
+                        || (cost == Items.EMERALD && on("xp") && result == Items.EXPERIENCE_BOTTLE);
+                if (!wanted || offer.isOutOfStock() || !offer.getCostB().isEmpty()) continue;
+                int have = count(cost);
+                for (int s = 0; s < 2; s++) {
+                    if (menu.getSlot(s).getItem().is(cost)) have += menu.getSlot(s).getItem().getCount();
+                }
+                if (have < offer.getCostA().getCount()) { missing = true; continue; }
+                int index = i;
+                clicks[0]++;
+                progress = true;
+                menu.setSelectionHint(index);
+                menu.tryMoveItems(index);
+                mc.getConnection().send(new ServerboundSelectTradePacket(index));
+                selected[0] = index;
+                wait = 8;
+                return false;
+            }
+            player.closeContainer();
+            (missing || free() == 0 ? waiting : done).add(v.getId());
+            wait = 8;
+            return true;
+        });
     }
 
-    private void loot(Minecraft mc, LocalPlayer player) {
-        if (!(mc.gui.screen() instanceof ContainerScreen screen)) { stop(mc, "Kiste geschlossen"); return; }
-        ChestMenu menu = screen.getMenu();
-        int free = 0;
-        for (int i = 0; i < 36; i++) {
-            if (player.getInventory().getItem(i).isEmpty()) free++;
+    // ---------- Kisten und Shulker ----------
+
+    private BooleanSupplier open(BlockPos pos) {
+        boolean[] sent = {false};
+        return () -> {
+            if (mc.gui.screen() instanceof AbstractContainerScreen<?>) { wait = 8; return true; }
+            if (!sent[0]) {
+                BlockHitResult hit = visibleBlock(player.getEyePosition(), pos);
+                if (hit == null) { stop("Kiste nicht erreichbar"); return false; }
+                player.lookAt(EntityAnchorArgument.Anchor.EYES, hit.getLocation());
+                mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+                sent[0] = true;
+            }
+            if (jobTicks > 60) { stop("Kiste geht nicht auf"); }
+            return false;
+        };
+    }
+
+    // Ein Klick pro Durchgang; true = nichts mehr zu tun
+    private boolean moveOne(AbstractContainerMenu menu) {
+        Set<Item> inside = new HashSet<>();
+        for (Slot s : menu.slots) if (s.container != player.getInventory()) inside.add(s.getItem().getItem());
+        for (Slot s : menu.slots) {
+            ItemStack stack = s.getItem();
+            if (stack.isEmpty()) continue;
+            boolean mine = s.container == player.getInventory();
+            boolean goods = stack.is(Items.GLOWSTONE) || stack.is(Items.EXPERIENCE_BOTTLE);
+            boolean put = mine && deposit && goods && inside.contains(stack.getItem())
+                    && menu.slots.stream().anyMatch(t -> t.container != player.getInventory()
+                    && (t.getItem().isEmpty() || (ItemStack.isSameItemSameComponents(t.getItem(), stack)
+                    && t.getItem().getCount() < stack.getMaxStackSize())));
+            boolean take = !mine && free() > 6 && (
+                    (on("flesh") && stack.is(Items.ROTTEN_FLESH) && count(Items.ROTTEN_FLESH) < 640)
+                    || (stack.is(Items.EMERALD) && count(Items.EMERALD) < 576)
+                    || (on("craft") && stack.is(Items.EMERALD_BLOCK) && count(Items.EMERALD) == 0
+                    && count(Items.EMERALD_BLOCK) < 64));
+            if (put || take) {
+                if (take) waiting.clear();
+                click(menu, s.index, 0, ContainerInput.QUICK_MOVE);
+                wait = 4;
+                return false;
+            }
         }
-        // 6 Plaetze bleiben frei fuer Emeralds und Einkaeufe
-        if (free > 6 && flesh(player) < 640 && ++ticks < 100) {
-            for (int i = 0; i < menu.getRowCount() * 9; i++) {
-                if (menu.getSlot(i).getItem().is(Items.ROTTEN_FLESH)) {
-                    mc.gameMode.handleContainerInput(menu.containerId, i, 0, ContainerInput.QUICK_MOVE, player);
-                    took = true;
-                    wait = 3;
-                    return;
+        return true;
+    }
+
+    private void transfer(BlockPos chest) {
+        first(() -> {
+            if (!(mc.gui.screen() instanceof AbstractContainerScreen<?> screen)) return true;
+            AbstractContainerMenu menu = screen.getMenu();
+            if (!moveOne(menu)) return false;
+            boolean need = (on("flesh") && count(Items.ROTTEN_FLESH) < 64) || count(Items.EMERALD) == 0;
+            if (on("shulkers") && need && free() > 7) {
+                for (Slot s : menu.slots) {
+                    if (s.container == player.getInventory() || !isShulker(s.getItem())) continue;
+                    if (usedShulkers.add(chest + ":" + s.index)) {
+                        useShulker(chest, menu, s.index);
+                        return true;
+                    }
                 }
             }
-        }
-        finishChest(player);
+            player.closeContainer();
+            wait = 8;
+            return true;
+        });
     }
 
-    private void finishChest(LocalPlayer player) {
-        boolean leftover = false;
-        if (player.containerMenu instanceof ChestMenu menu) {
-            for (int i = 0; i < menu.getRowCount() * 9; i++) {
-                if (menu.getSlot(i).getItem().is(Items.ROTTEN_FLESH)) leftover = true;
+    private void useShulker(BlockPos chest, AbstractContainerMenu menu, int chestSlot) {
+        BlockPos spot = placeSpot();
+        if (spot == null) { player.closeContainer(); return; }
+        int hotbar = -1;
+        for (int i = 0; i < 9; i++) if (player.getInventory().getItem(i).isEmpty()) { hotbar = i; break; }
+        if (hotbar < 0) { player.closeContainer(); say("Kein freier Hotbar-Platz fuer Shulker"); return; }
+        int bar = hotbar;
+        Set<Integer> before = new HashSet<>();
+        int[] back = {-1};
+
+        click(menu, chestSlot, bar, ContainerInput.SWAP);
+        first(pause(8),
+                once(() -> player.closeContainer()), pause(8),
+                once(() -> {
+                    player.getInventory().setSelectedSlot(bar);
+                    Vec3 top = new Vec3(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5);
+                    player.lookAt(EntityAnchorArgument.Anchor.EYES, top);
+                    mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND,
+                            new BlockHitResult(top, Direction.UP, spot.below(), false));
+                }), pause(10),
+                () -> {
+                    if (!(mc.level.getBlockState(spot).getBlock() instanceof ShulkerBoxBlock)) {
+                        stop("Shulker liess sich nicht platzieren");
+                        return false;
+                    }
+                    return true;
+                },
+                open(spot),
+                () -> !(mc.gui.screen() instanceof AbstractContainerScreen<?> s) || moveOne(s.getMenu()),
+                once(() -> player.closeContainer()), pause(12),
+                once(() -> {
+                    for (int i = 0; i < 36; i++) if (isShulker(player.getInventory().getItem(i))) before.add(i);
+                    mc.gameMode.startDestroyBlock(spot, Direction.UP);
+                }),
+                () -> {
+                    if (mc.level.getBlockState(spot).isAir()) return true;
+                    mc.gameMode.continueDestroyBlock(spot, Direction.UP);
+                    player.swing(InteractionHand.MAIN_HAND);
+                    return false;
+                },
+                () -> {
+                    // warten, bis die Shulker wieder eingesammelt ist
+                    for (int i = 0; i < 36; i++) {
+                        if (isShulker(player.getInventory().getItem(i)) && !before.contains(i)) {
+                            back[0] = i;
+                            return true;
+                        }
+                    }
+                    if (jobTicks > 100) stop("Shulker nicht eingesammelt, bitte bei dir aufheben");
+                    return false;
+                },
+                open(chest),
+                once(() -> {
+                    if (!(mc.gui.screen() instanceof AbstractContainerScreen<?> s)) return;
+                    for (Slot slot : s.getMenu().slots) {
+                        if (slot.container == player.getInventory() && slot.getContainerSlot() == back[0]) {
+                            click(s.getMenu(), slot.index, 0, ContainerInput.PICKUP);
+                            click(s.getMenu(), chestSlot, 0, ContainerInput.PICKUP);
+                            break;
+                        }
+                    }
+                }), pause(8),
+                once(() -> transfer(chest)));
+    }
+
+    private BlockPos placeSpot() {
+        BlockPos here = player.blockPosition();
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos p = here.relative(d);
+            if (mc.level.getBlockState(p).isAir() && mc.level.getBlockState(p.above()).isAir()
+                    && height(p.below()) == 1.0) return p;
+        }
+        return null;
+    }
+
+    private void craft() {
+        int slot = -1;
+        for (int i = 0; i < 36; i++) {
+            if (player.getInventory().getItem(i).is(Items.EMERALD_BLOCK)) { slot = i; break; }
+        }
+        int menuSlot = slot < 9 ? slot + 36 : slot;
+        AbstractContainerMenu inv = player.inventoryMenu;
+        later(once(() -> {
+            click(inv, menuSlot, 0, ContainerInput.PICKUP);
+            click(inv, 1, 0, ContainerInput.PICKUP);
+        }), pause(10),
+                once(() -> click(inv, 0, 0, ContainerInput.QUICK_MOVE)), pause(10),
+                once(() -> click(inv, 1, 0, ContainerInput.QUICK_MOVE)), pause(5));
+    }
+
+    // ---------- Laufen ----------
+
+    private BooleanSupplier walk(List<BlockPos> path, Function<Vec3, Boolean> goal, Runnable failed) {
+        int[] step = {0};
+        return () -> {
+            if (goal.apply(player.getEyePosition()) && player.onGround()) { releaseKeys(); return true; }
+            if (step[0] >= path.size() || jobTicks > 300) {
+                releaseKeys();
+                jobs.clear();
+                failed.run();
+                return true;
             }
-        }
-        player.closeContainer();
-        // Kisten mit Rest werden spaeter noch einmal besucht
-        if (took && leftover) {
-            chest = null;
-            state = State.SEARCH;
-            wait = 10;
-            return;
-        }
-        checked.add(chest);
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            // zweite Haelfte einer Doppelkiste
-            BlockPos other = chest.relative(dir);
-            if (player.level().getBlockState(chest).getBlock() instanceof ChestBlock
-                    && player.level().getBlockState(other).getBlock() instanceof ChestBlock) checked.add(other);
-        }
-        chest = null;
-        state = State.SEARCH;
-        wait = 10;
+            BlockPos node = path.get(step[0]);
+            double dx = node.getX() + 0.5 - player.getX();
+            double dz = node.getZ() + 0.5 - player.getZ();
+            if (dx * dx + dz * dz < 0.09 && Math.abs(node.getY() - player.getY()) < 0.8) {
+                step[0]++;
+                return false;
+            }
+            player.setYRot((float) Math.toDegrees(Math.atan2(-dx, dz)));
+            mc.options.keyUp.setDown(true);
+            mc.options.keyJump.setDown(node.getY() > player.getY() + 0.6 && player.onGround());
+            return false;
+        };
     }
 
-    private static boolean isChest(Minecraft mc, BlockPos pos) {
-        var block = mc.level.getBlockState(pos).getBlock();
-        return block instanceof ChestBlock || block instanceof BarrelBlock;
-    }
-
-    private static BlockHitResult visibleChest(Minecraft mc, LocalPlayer player, Vec3 eye, BlockPos pos) {
-        Vec3 center = Vec3.atCenterOf(pos);
-        double reach = player.blockInteractionRange() - 0.3;
-        if (eye.distanceToSqr(center) > reach * reach) return null;
-        BlockHitResult hit = mc.level.clip(new ClipContext(eye, center, ClipContext.Block.OUTLINE,
-                ClipContext.Fluid.NONE, player));
-        return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(pos) ? hit : null;
-    }
-
-    private static int flesh(LocalPlayer player) {
-        return player.getInventory().countItem(Items.ROTTEN_FLESH);
-    }
-
-    private void walk(Minecraft mc, LocalPlayer player) {
-        if (step >= path.size()) { repath(mc, player); return; }
-
-        BlockPos node = path.get(step);
-        double dx = node.getX() + 0.5 - player.getX();
-        double dz = node.getZ() + 0.5 - player.getZ();
-        if (dx * dx + dz * dz < 0.09 && Math.abs(node.getY() - player.getY()) < 0.8) {
-            step++;
-            ticks = 0;
-            return;
-        }
-        player.setYRot((float) Math.toDegrees(Math.atan2(-dx, dz)));
-        mc.options.keyUp.setDown(true);
-        mc.options.keyJump.setDown(node.getY() > player.getY() + 0.6 && player.onGround());
-        if (++ticks > 40) repath(mc, player);
-    }
-
-    private void repath(Minecraft mc, LocalPlayer player) {
-        releaseKeys(mc);
-        List<BlockPos> found = null;
-        if (++retries <= 3) {
-            found = findPath(mc, player, eye -> chest != null
-                    ? visibleChest(mc, player, eye, chest) != null
-                    : visiblePoint(mc, player, eye, target) != null);
-        }
-        if (found == null) {
-            if (chest != null) finishChest(player); else next();
-            return;
-        }
-        path = found;
-        step = 0;
-        ticks = 0;
-    }
-
-    // Breitensuche: kuerzester Weg zu einem Platz mit freier Sicht auf den Villager
-    private List<BlockPos> findPath(Minecraft mc, LocalPlayer player, Function<Vec3, Boolean> goal) {
+    private List<BlockPos> findPath(Function<Vec3, Boolean> goal) {
         BlockPos start = BlockPos.containing(player.getX(), player.getY() + 0.01, player.getZ());
         ArrayDeque<BlockPos> queue = new ArrayDeque<>();
         Map<BlockPos, BlockPos> from = new HashMap<>();
@@ -301,8 +459,7 @@ public class ClericTrader implements ClientModInitializer {
         from.put(start, start);
         while (!queue.isEmpty() && from.size() < 6000) {
             BlockPos pos = queue.poll();
-            Vec3 eye = new Vec3(pos.getX() + 0.5, pos.getY() + player.getEyeHeight(), pos.getZ() + 0.5);
-            if (goal.apply(eye)) {
+            if (goal.apply(new Vec3(pos.getX() + 0.5, pos.getY() + player.getEyeHeight(), pos.getZ() + 0.5))) {
                 List<BlockPos> result = new ArrayList<>();
                 for (BlockPos p = pos; !p.equals(start); p = from.get(p)) result.add(p);
                 result.add(start);
@@ -314,9 +471,9 @@ public class ClericTrader implements ClientModInitializer {
                     BlockPos side = pos.relative(dir);
                     BlockPos next = side.above(dy);
                     if (from.containsKey(next) || next.distSqr(start) > 1600) continue;
-                    if (dy == 1 && !free(mc, pos.above(2))) continue;
-                    if (dy < 0 && !(free(mc, side) && free(mc, side.above()))) continue;
-                    if (!standable(mc, next)) continue;
+                    if (dy == 1 && !passable(pos.above(2))) continue;
+                    if (dy < 0 && !(passable(side) && passable(side.above()))) continue;
+                    if (!standable(next)) continue;
                     from.put(next, pos);
                     queue.add(next);
                 }
@@ -325,140 +482,86 @@ public class ClericTrader implements ClientModInitializer {
         return null;
     }
 
-    private static double height(Minecraft mc, BlockPos pos) {
+    private double height(BlockPos pos) {
         var shape = mc.level.getBlockState(pos).getCollisionShape(mc.level, pos);
         return shape.isEmpty() ? 0 : shape.max(Direction.Axis.Y);
     }
 
-    private static boolean free(Minecraft mc, BlockPos pos) {
+    private boolean passable(BlockPos pos) {
         BlockState state = mc.level.getBlockState(pos);
-        return !(state.getBlock() instanceof TrapDoorBlock) && state.getFluidState().isEmpty()
-                && height(mc, pos) == 0;
+        return !(state.getBlock() instanceof TrapDoorBlock) && state.getFluidState().isEmpty() && height(pos) == 0;
     }
 
-    private static boolean standable(Minecraft mc, BlockPos pos) {
+    private boolean standable(BlockPos pos) {
         if (mc.level.getBlockState(pos).getBlock() instanceof TrapDoorBlock
                 || mc.level.getBlockState(pos.below()).getBlock() instanceof TrapDoorBlock
                 || !mc.level.getBlockState(pos).getFluidState().isEmpty()) return false;
-        double feet = height(mc, pos);
-        if (feet > 0.5 || !free(mc, pos.above())) return false;
-        if (feet > 0.2 && !free(mc, pos.above(2))) return false;
-        double floor = height(mc, pos.below());
+        double feet = height(pos);
+        if (feet > 0.5 || !passable(pos.above())) return false;
+        if (feet > 0.2 && !passable(pos.above(2))) return false;
+        double floor = height(pos.below());
         return feet > 0 || (floor > 0.5 && floor <= 1.0);
     }
 
-    private static Vec3 visiblePoint(Minecraft mc, LocalPlayer player, Vec3 eye, Villager villager) {
+    // ---------- Helfer ----------
+
+    private Vec3 visiblePoint(Vec3 eye, Villager v) {
         double reach = player.entityInteractionRange() - 0.3;
-        for (Vec3 point : new Vec3[] { villager.getEyePosition(), villager.getBoundingBox().getCenter() }) {
-            if (eye.distanceToSqr(point) <= reach * reach
-                    && mc.level.clip(new ClipContext(eye, point, ClipContext.Block.OUTLINE,
-                            ClipContext.Fluid.NONE, player)).getType() == HitResult.Type.MISS) {
+        for (Vec3 point : new Vec3[] {v.getEyePosition(), v.getBoundingBox().getCenter()}) {
+            if (eye.distanceToSqr(point) <= reach * reach && mc.level.clip(new ClipContext(eye, point,
+                    ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player)).getType() == HitResult.Type.MISS) {
                 return point;
             }
         }
         return null;
     }
 
-    private void trade(Minecraft mc, LocalPlayer player) {
-        if (!(mc.gui.screen() instanceof MerchantScreen screen)) { stop(mc, "Handelsfenster geschlossen"); return; }
-        MerchantMenu menu = screen.getMenu();
-
-        if (selected >= 0) {
-            // Shift-Klick auf das Ergebnis handelt so oft wie möglich
-            if (!menu.getSlot(2).getItem().isEmpty()) {
-                mc.gameMode.handleContainerInput(menu.containerId, 2, 0, ContainerInput.QUICK_MOVE, player);
-            }
-            selected = -1;
-            wait = 8;
-            return;
-        }
-
-        if (player.getInventory().getFreeSlot() == -1) {
-            player.closeContainer();
-            stop(mc, "Inventar voll");
-            return;
-        }
-
-        int available = emeralds(player) + paymentEmeralds(menu);
-        MerchantOffers offers = menu.getOffers();
-        for (int i = 0; i < offers.size() && clicks < 30; i++) {
-            MerchantOffer offer = offers.get(i);
-            boolean sell = offer.getResult().is(Items.EMERALD) && offer.getCostA().is(Items.ROTTEN_FLESH);
-            boolean buy = (offer.getResult().is(Items.GLOWSTONE) || offer.getResult().is(Items.EXPERIENCE_BOTTLE))
-                    && offer.getCostA().is(Items.EMERALD);
-            int have = sell ? flesh(player) + paymentFlesh(menu) : available;
-            if (sell && !offer.isOutOfStock() && have < offer.getCostA().getCount() && !checked.containsAll(nearbyChests(mc, player))) {
-                // Nachschub holen und spaeter zu diesem Villager zurueck
-                player.closeContainer();
-                target = null;
-                state = State.SEARCH;
-                wait = 10;
-                return;
-            }
-            if ((sell || buy) && !offer.isOutOfStock()
-                    && offer.getCostB().isEmpty() && have >= offer.getCostA().getCount()) {
-                menu.setSelectionHint(i);
-                menu.tryMoveItems(i);
-                mc.getConnection().send(new ServerboundSelectTradePacket(i));
-                selected = i;
-                clicks++;
-                wait = 8;
-                return;
-            }
-        }
-        player.closeContainer();
-        next();
+    private BlockHitResult visibleBlock(Vec3 eye, BlockPos pos) {
+        Vec3 center = Vec3.atCenterOf(pos);
+        double reach = player.blockInteractionRange() - 0.3;
+        if (eye.distanceToSqr(center) > reach * reach) return null;
+        BlockHitResult hit = mc.level.clip(new ClipContext(eye, center, ClipContext.Block.OUTLINE,
+                ClipContext.Fluid.NONE, player));
+        return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(pos) ? hit : null;
     }
 
-    private static List<BlockPos> nearbyChests(Minecraft mc, LocalPlayer player) {
-        List<BlockPos> chests = new ArrayList<>();
+    private List<BlockPos> containers() {
+        List<BlockPos> result = new ArrayList<>();
         BlockPos here = player.blockPosition();
         for (BlockPos p : BlockPos.betweenClosed(here.offset(-16, -4, -16), here.offset(16, 4, 16))) {
-            if (isChest(mc, p)) chests.add(p.immutable());
+            Block b = mc.level.getBlockState(p).getBlock();
+            if (b instanceof ChestBlock || b instanceof BarrelBlock || b instanceof ShulkerBoxBlock) {
+                result.add(p.immutable());
+            }
         }
-        return chests;
+        result.sort(Comparator.comparingDouble(p -> p.distSqr(here)));
+        return result;
     }
 
-    private static int paymentFlesh(MerchantMenu menu) {
-        int sum = 0;
-        for (int i = 0; i < 2; i++) {
-            if (menu.getSlot(i).getItem().is(Items.ROTTEN_FLESH)) sum += menu.getSlot(i).getItem().getCount();
-        }
-        return sum;
+    private static boolean isShulker(ItemStack stack) {
+        return Block.byItem(stack.getItem()) instanceof ShulkerBoxBlock;
     }
 
-    private void next() {
-        if (target != null) done.add(target.getId());
-        target = null;
-        state = State.SEARCH;
-        wait = 10;
+    private void click(AbstractContainerMenu menu, int slot, int button, ContainerInput type) {
+        mc.gameMode.handleContainerInput(menu.containerId, slot, button, type, player);
     }
 
-    private static int emeralds(LocalPlayer player) {
-        return player.getInventory().countItem(Items.EMERALD);
+    private int count(Item item) { return player.getInventory().countItem(item); }
+
+    private int goods() { return count(Items.GLOWSTONE) + count(Items.EXPERIENCE_BOTTLE); }
+
+    private int free() {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (player.getInventory().getItem(i).isEmpty()) n++;
+        return n;
     }
 
-    private static int paymentEmeralds(MerchantMenu menu) {
-        int sum = 0;
-        for (int i = 0; i < 2; i++) {
-            if (menu.getSlot(i).getItem().is(Items.EMERALD)) sum += menu.getSlot(i).getItem().getCount();
-        }
-        return sum;
-    }
-
-    private void stop(Minecraft mc, String message) {
-        state = State.OFF;
-        wait = 0;
-        releaseKeys(mc);
-        say(mc, message);
-    }
-
-    private static void releaseKeys(Minecraft mc) {
+    private void releaseKeys() {
         mc.options.keyUp.setDown(false);
         mc.options.keyJump.setDown(false);
     }
 
-    private static void say(Minecraft mc, String message) {
-        if (mc.player != null) mc.player.sendOverlayMessage(Component.literal(message));
+    private void say(String message) {
+        if (player != null) player.sendOverlayMessage(Component.literal(message));
     }
 }
